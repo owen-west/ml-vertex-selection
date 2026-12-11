@@ -1,23 +1,41 @@
 import argparse
 import json
 import random
+import sys
+from collections import Counter, defaultdict
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from tqdm import tqdm
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from src.preprocessing.metrics import count_jsonl_records
+
+
 SPLIT_NAMES = ("train", "validation", "test")
 
 
-def available_meshes(samples_dir):
+def available_meshes(samples_dir, cell_counts=None):
     """Return unique mesh paths with samples at one or more resolutions."""
-    return sorted({
-        path.parent.relative_to(resolution_dir).as_posix()
+    meshes = set()
+    resolutions = sorted(
+        resolution_dir
         for resolution_dir in samples_dir.iterdir()
         if resolution_dir.is_dir() and resolution_dir.name.isdecimal()
-        for path in resolution_dir.rglob("samples.jsonl")
-        if path.parent != resolution_dir and path.is_file() and path.stat().st_size > 0
-    })
+    )
+    for resolution_dir in resolutions:
+        files = resolution_dir.rglob("samples.jsonl")
+        for path in tqdm(files, desc=f"Inventory {resolution_dir.name}×{resolution_dir.name}",
+                         unit="file", disable=None):
+            if path.parent == resolution_dir or not path.is_file() or not path.stat().st_size:
+                continue
+            mesh = path.parent.relative_to(resolution_dir).as_posix()
+            meshes.add(mesh)
+            if cell_counts is not None:
+                cell_counts[resolution_dir.name][mesh] = count_jsonl_records(path)
+    return sorted(meshes)
 
 
 def split_meshes(meshes, percentages, seed):
@@ -51,6 +69,8 @@ def main():
     parser.add_argument("--samples-dir", type=Path, default=ROOT / "data" / "grid_cells")
     parser.add_argument("--output", type=Path, help="Manifest path (default: splits.json in the samples directory)")
     parser.add_argument("--seed", type=int, default=42, help="Shuffle seed (default: 42)")
+    parser.add_argument("--count-cells", action="store_true",
+                        help="Read JSONL files to report eligible-cell counts by split and resolution")
     parser.add_argument(
         "--percentages", type=int, nargs=3, metavar=("TRAIN", "VALIDATION", "TEST"),
         default=(80, 10, 10), help="Split percentages (default: 80 10 10)",
@@ -61,7 +81,8 @@ def main():
         parser.error("--percentages must be positive and add up to 100")
     if not args.samples_dir.is_dir():
         parser.error(f"Samples directory does not exist: {args.samples_dir}")
-    meshes = available_meshes(args.samples_dir)
+    cell_counts = defaultdict(dict) if args.count_cells else None
+    meshes = available_meshes(args.samples_dir, cell_counts)
     if len(meshes) < len(SPLIT_NAMES):
         parser.error(f"Need at least three meshes with saved samples, found {len(meshes)}")
 
@@ -84,7 +105,19 @@ def main():
 
     print(f"Saved {len(meshes):,} meshes to {output}")
     for name, members in splits.items():
-        print(f"  {name}: {len(members):,}")
+        print(f"  {name}: {len(members):,} meshes ({len(members) / len(meshes):.2%})")
+
+    if cell_counts is not None:
+        split_by_mesh = {mesh: name for name, members in splits.items() for mesh in members}
+        for resolution in sorted(cell_counts, key=int):
+            counts = Counter()
+            for mesh, count in cell_counts[resolution].items():
+                counts[split_by_mesh[mesh]] += count
+            total = counts.total()
+            if not total:
+                continue
+            shares = ", ".join(f"{name} {counts[name]:,} ({counts[name] / total:.2%})" for name in SPLIT_NAMES)
+            print(f"  {resolution}×{resolution}: {total:,} cells · {shares}")
 
 
 if __name__ == "__main__":

@@ -13,6 +13,14 @@ And if you would like to download the ABC dataset with our scripts, you must als
 
 ## Create 2D Slices (Optional)
 
+## Dataset progress
+
+The dataset scripts report workload totals and remaining work. In a terminal,
+long-running stages also show a progress bar with their processing rate.
+Pass `--count-cells` to `generate_grid_cells.py`, `calculate_oracle.py`, or
+`split_grid_cells.py` for exact dataset-wide cell counts. This reads JSONL
+files, so it can take longer on a large dataset.
+
 ## Training the Model
 
 ## Results

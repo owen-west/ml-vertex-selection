@@ -2,6 +2,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from tqdm import tqdm
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -23,19 +24,14 @@ def is_processed(mesh_path):
     return (get_output_dir(mesh_path) / ".complete").exists()
 
 
-def count_slices():
-    return sum(
-        1 for path in OUTPUT_DIR.rglob("*.json")
-        if path.is_file()
-        and (path.parent / ".complete").exists()
-    )
-
-
-def count_processed_meshes():
-    return sum(
-        1 for path in OUTPUT_DIR.rglob(".complete")
-        if path.is_file()
-    )
+def dataset_counts():
+    meshes = slices = 0
+    markers = OUTPUT_DIR.rglob(".complete")
+    for marker in tqdm(markers, desc="Inventory saved slices", unit="mesh", disable=None):
+        if marker.is_file():
+            meshes += 1
+            slices += sum(1 for path in marker.parent.glob("*.json") if path.is_file())
+    return meshes, slices
 
 
 def main():
@@ -96,18 +92,12 @@ def main():
 
     # Count existing data, including slices whose OBJ files
     # have already been deleted
-    existing_slices = count_slices()
-    existing_processed_meshes = count_processed_meshes()
+    existing_processed_meshes, existing_slices = dataset_counts()
 
     # Find all currently downloaded OBJ files
     all_meshes = sorted(ABC_DIR.rglob("*.obj"))
 
     # Identify previously processed and unprocessed meshes
-    completed = [
-        path for path in all_meshes
-        if is_processed(path)
-    ]
-
     pending = [
         path for path in all_meshes
         if not is_processed(path)
@@ -123,7 +113,7 @@ def main():
     print("=" * 55)
     print(f"Available OBJ meshes:     {len(all_meshes):,}")
     print(f"Total processed meshes:   {existing_processed_meshes:,}")
-    print(f"Processed available OBJs: {len(completed):,}")
+    print(f"Processed available OBJs: {len(all_meshes) - len(pending):,}")
     print(f"Existing slices:          {existing_slices:,}")
     print(f"Remaining meshes:         {len(pending):,}")
     print(f"Meshes to process:        {len(mesh_paths):,}")
@@ -142,7 +132,8 @@ def main():
     failed_meshes = 0
     empty_meshes = 0
 
-    for i, path in enumerate(mesh_paths):
+    progress = tqdm(mesh_paths, desc="Generate slices", unit="mesh", disable=None)
+    for path in progress:
         shape_id = path.parent.name
         relative_path = path.relative_to(ABC_DIR)
 
@@ -150,13 +141,6 @@ def main():
         output_dir.mkdir(parents=True, exist_ok=True)
 
         marker = output_dir / ".complete"
-
-        print(
-            f"[{i + 1}/{len(mesh_paths)}] "
-            f"Processing {shape_id}",
-            end="",
-            flush=True
-        )
 
         try:
             # Remove completion marker before regeneration
@@ -201,15 +185,14 @@ def main():
             if slice_count == 0:
                 empty_meshes += 1
 
-            print(f" -> {slice_count} unique slices")
-
         except Exception as e:
             failed_meshes += 1
-            print(f" -> FAILED: {e}")
+            tqdm.write(f"{relative_path} failed: {e}", file=sys.stderr)
+
+        progress.set_postfix(slices=total_slices, failed=failed_meshes, refresh=False)
 
     # Recount the dataset to account for regenerated slices
-    final_slice_count = count_slices()
-    final_processed_meshes = count_processed_meshes()
+    final_processed_meshes, final_slice_count = dataset_counts()
 
     print()
     print("=" * 55)
@@ -228,6 +211,7 @@ def main():
     print(f"Total existing slices:    {final_slice_count:,}")
     print("-" * 55)
     print(f"Total processed meshes:   {final_processed_meshes:,}")
+    print(f"Available meshes remaining: {sum(not is_processed(path) for path in all_meshes):,}")
 
     if successful_meshes > 0:
         average = total_slices / successful_meshes

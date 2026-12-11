@@ -3,6 +3,7 @@ import subprocess
 import shutil
 import urllib.request
 from pathlib import Path
+from tqdm import tqdm
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -36,7 +37,7 @@ def download_chunk(chunk, urls):
 
     url = urls[filename]
 
-    print(f"Downloading chunk {chunk:04d}")
+    tqdm.write(f"Downloading chunk {chunk:04d}")
 
     subprocess.run([
         "curl",
@@ -60,13 +61,15 @@ def extract_chunk(archive, chunk):
     if executable is None:
         raise RuntimeError("7-Zip is not installed")
 
-    print(f"Extracting {archive.name}")
+    tqdm.write(f"Extracting {archive.name}")
 
     subprocess.run([
         executable,
         "x",
         str(archive),
         f"-o{output_dir}",
+        "-bso0",
+        "-bsp2",
         "-y"
     ], check=True)
 
@@ -109,8 +112,9 @@ def main():
 
     chunks = remaining[:args.count]
 
-    print(f"Completed chunks: {len(completed)}/100")
-    print(f"Chunks to download: {chunks}")
+    existing_meshes = sum(1 for _ in OBJ_DIR.rglob("*.obj"))
+    print(f"ABC chunks: 100 total, {len(completed):,} complete, {len(remaining):,} remaining.")
+    print(f"Local OBJ meshes: {existing_meshes:,}. Chunks in this run: {len(chunks):,}.", flush=True)
 
     if not chunks:
         print("All chunks have already been downloaded!")
@@ -118,7 +122,7 @@ def main():
 
     urls = get_download_urls()
 
-    for chunk in chunks:
+    for chunk in tqdm(chunks, desc="Download and extract", unit="chunk", disable=None):
         archive = download_chunk(chunk, urls)
         extract_chunk(archive, chunk)
 
@@ -128,7 +132,12 @@ def main():
         if args.keep_archives:
             archive.unlink()
 
-    print("Finished!")
+        chunk_meshes = sum(1 for _ in marker.parent.rglob("*.obj"))
+        tqdm.write(f"Chunk {chunk:04d}: {chunk_meshes:,} OBJ meshes on disk.")
+
+    final_meshes = sum(1 for _ in OBJ_DIR.rglob("*.obj"))
+    print(f"Local OBJ meshes: {final_meshes:,} ({final_meshes - existing_meshes:+,} this run).")
+    print(f"Completed {len(chunks):,} chunks this run. {len(remaining) - len(chunks):,} remain.")
 
 
 
