@@ -23,6 +23,21 @@ def is_processed(mesh_path):
     return (get_output_dir(mesh_path) / ".complete").exists()
 
 
+def count_slices():
+    return sum(
+        1 for path in OUTPUT_DIR.rglob("*.json")
+        if path.is_file()
+        and (path.parent / ".complete").exists()
+    )
+
+
+def count_processed_meshes():
+    return sum(
+        1 for path in OUTPUT_DIR.rglob(".complete")
+        if path.is_file()
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Generate unique simplified 2D slices from ABC meshes"
@@ -77,12 +92,14 @@ def main():
     if args.duplicate_tolerance <= 0:
         parser.error("--duplicate-tolerance must be positive")
 
-    if not ABC_DIR.exists():
-        parser.error(f"ABC dataset directory not found: {ABC_DIR}")
-
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Find all downloaded OBJ files
+    # Count existing data, including slices whose OBJ files
+    # have already been deleted
+    existing_slices = count_slices()
+    existing_processed_meshes = count_processed_meshes()
+
+    # Find all currently downloaded OBJ files
     all_meshes = sorted(ABC_DIR.rglob("*.obj"))
 
     # Identify previously processed and unprocessed meshes
@@ -101,18 +118,20 @@ def main():
     else:
         mesh_paths = pending[:args.max_meshes]
 
-    print("=" * 50)
+    print("=" * 55)
     print("ABC Slice Generation")
-    print("=" * 50)
-    print(f"Total available meshes: {len(all_meshes)}")
-    print(f"Previously processed:   {len(completed)}")
-    print(f"Remaining meshes:       {len(pending)}")
-    print(f"Meshes to process:      {len(mesh_paths)}")
-    print(f"Slices per axis:        {args.slices_per_axis}")
-    print(f"Simplify tolerance:     {args.simplify_tolerance}")
-    print(f"Duplicate tolerance:    {args.duplicate_tolerance}")
-    print(f"Force regeneration:     {args.force}")
-    print("=" * 50)
+    print("=" * 55)
+    print(f"Available OBJ meshes:     {len(all_meshes):,}")
+    print(f"Total processed meshes:   {existing_processed_meshes:,}")
+    print(f"Processed available OBJs: {len(completed):,}")
+    print(f"Existing slices:          {existing_slices:,}")
+    print(f"Remaining meshes:         {len(pending):,}")
+    print(f"Meshes to process:        {len(mesh_paths):,}")
+    print(f"Slices per axis:          {args.slices_per_axis}")
+    print(f"Simplify tolerance:       {args.simplify_tolerance}")
+    print(f"Duplicate tolerance:      {args.duplicate_tolerance}")
+    print(f"Force regeneration:       {args.force}")
+    print("=" * 55)
 
     if not mesh_paths:
         print("No meshes to process.")
@@ -188,21 +207,38 @@ def main():
             failed_meshes += 1
             print(f" -> FAILED: {e}")
 
+    # Recount the dataset to account for regenerated slices
+    final_slice_count = count_slices()
+    final_processed_meshes = count_processed_meshes()
+
     print()
-    print("=" * 50)
+    print("=" * 55)
     print("Generation Summary")
-    print("=" * 50)
-    print(f"Successfully processed: {successful_meshes}")
-    print(f"Failed meshes:          {failed_meshes}")
-    print(f"Meshes with no slices:  {empty_meshes}")
-    print(f"Total new slices:       {total_slices}")
+    print("=" * 55)
+    print(f"Successfully processed:   {successful_meshes:,}")
+    print(f"Failed meshes:            {failed_meshes:,}")
+    print(f"Meshes with no slices:    {empty_meshes:,}")
+    print("-" * 55)
+    print(f"Previous slices:          {existing_slices:,}")
+    print(f"Slices generated:         {total_slices:,}")
+    print(
+        f"Net change in slices:     "
+        f"{final_slice_count - existing_slices:+,}"
+    )
+    print(f"Total existing slices:    {final_slice_count:,}")
+    print("-" * 55)
+    print(f"Total processed meshes:   {final_processed_meshes:,}")
 
     if successful_meshes > 0:
         average = total_slices / successful_meshes
-        print(f"Average slices/mesh:    {average:.2f}")
+        print(f"New slices per mesh:      {average:.2f}")
 
-    print(f"Output directory:       {OUTPUT_DIR}")
-    print("=" * 50)
+    if final_processed_meshes > 0:
+        overall_average = final_slice_count / final_processed_meshes
+        print(f"Overall slices per mesh:  {overall_average:.2f}")
+
+    print(f"Output directory:         {OUTPUT_DIR}")
+    print("=" * 55)
 
 
 if __name__ == "__main__":
