@@ -1,7 +1,9 @@
 import argparse
 import json
+import os
 import sys
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from tqdm import tqdm
@@ -60,6 +62,26 @@ def write_scores(source, output):
     return count, candidate_count
 
 
+def score_file(job):
+    mesh, resolution, source, output = job
+    try:
+        cells, candidates = write_scores(source, output)
+    except (OSError, ValueError) as error:
+        return mesh, resolution, 0, 0, str(error)
+    return mesh, resolution, cells, candidates, None
+
+
+def score_jobs(jobs, workers):
+    if workers <= 1:
+        yield from map(score_file, jobs)
+        return
+
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(score_file, job) for job in jobs]
+        for future in as_completed(futures):
+            yield future.result()
+
+
 def main():
     parser = argparse.ArgumentParser(description="Label eligible grid cells with one-vertex oracle scores")
     parser.add_argument("--max-meshes", type=int, default=100,
@@ -70,10 +92,14 @@ def main():
     parser.add_argument("--output-dir", type=Path, default=ROOT / "data" / "oracle")
     parser.add_argument("--count-cells", action="store_true",
                         help="Read input JSONL files to count all eligible and unscored cells")
+    parser.add_argument("--workers", type=int, default=min(4, os.process_cpu_count() or 1),
+                        help="Number of worker processes (default: up to 4; 1 runs serially)")
     args = parser.parse_args()
 
     if args.max_meshes < 1:
         parser.error("--max-meshes must be positive")
+    if args.workers < 1:
+        parser.error("--workers must be positive")
     if args.resolutions and min(args.resolutions) < 1:
         parser.error("--resolutions must be positive")
     if not args.samples_dir.is_dir():
@@ -87,6 +113,12 @@ def main():
         args.samples_dir, args.output_dir, sorted(set(resolutions)), args.count_cells
     )
     selected = sorted(pending)[:args.max_meshes]
+    jobs = [
+        (mesh, resolution, source, output)
+        for mesh in selected
+        for resolution, source, output in pending[mesh]
+    ]
+    workers = min(args.workers, len(jobs))
     print(f"Eligible meshes: {len(meshes):,}. Complete: {len(meshes) - len(pending):,}. "
           f"Pending: {len(pending):,}. In this run: {len(selected):,}.")
     for resolution, stats in totals.items():
@@ -96,29 +128,28 @@ def main():
             print(f"  Eligible cells: {stats['cells']:,}. "
                   f"Unscored cells: {stats['cells'] - stats['covered_cells']:,}.")
 
-    failures = finished_meshes = candidates = 0
+    if jobs:
+        print(f"Scoring {len(jobs):,} mesh/resolution pairs with {workers:,} workers.", flush=True)
+    failures = candidates = 0
+    failed_meshes = set()
     new_cells = Counter()
-    progress = tqdm(selected, desc="Score oracle cells", unit="mesh", disable=None)
-    for mesh in progress:
-        mesh_failed = False
-        for resolution, source, output in pending[mesh]:
-            try:
-                count, candidate_count = write_scores(source, output)
-            except (OSError, ValueError) as error:
+    results = score_jobs(jobs, workers)
+    with tqdm(results, total=len(jobs), desc="Score oracle cells", unit="file", disable=None) as progress:
+        for mesh, resolution, count, candidate_count, error in progress:
+            if error is None:
+                new_cells[resolution] += count
+                totals[resolution]["complete"] += 1
+                totals[resolution]["covered_cells"] += count
+                candidates += candidate_count
+            else:
                 failures += 1
-                mesh_failed = True
+                failed_meshes.add(mesh)
                 tqdm.write(f"{mesh} ({resolution}×{resolution}) failed: {error}", file=sys.stderr)
-                continue
-            new_cells[resolution] += count
-            totals[resolution]["complete"] += 1
-            totals[resolution]["covered_cells"] += count
-            candidates += candidate_count
-        finished_meshes += not mesh_failed
-        progress.set_postfix(cells=new_cells.total(), candidates=candidates, failed=failures, refresh=False)
+            progress.set_postfix(cells=new_cells.total(), candidates=candidates, failed=failures, refresh=False)
 
     print(f"Attempted {len(selected):,} meshes, scored {new_cells.total():,} cells "
           f"and {candidates:,} candidates, {failures:,} failed mesh/resolution pairs.")
-    print(f"Meshes still pending: {len(pending) - finished_meshes:,}.")
+    print(f"Meshes still pending: {len(pending) - len(selected) + len(failed_meshes):,}.")
     for resolution, stats in totals.items():
         print(f"{resolution}×{resolution}: {new_cells[resolution]:,} newly scored cells, "
               f"{stats['files'] - stats['complete']:,} mesh files remaining.")
