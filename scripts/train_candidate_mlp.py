@@ -23,21 +23,21 @@ DEFAULTS = {
     "device": "auto",
     "learning_rate": 0.001,
     "batch_size": 2048,
-    "max_epochs": 10,
+    "max_epochs": 30,
     "patience": 5,
     "seed": 42,
     "resolutions": [16, 32, 64, 128],
     "objective": "classification",
     "regression_loss": "mse",
     "huber_delta": 1.0,
-    "sampling": "shuffle",
+    "sampling": "shard_shuffle",
     "num_workers": 4,
     "subset_size": None,
     "validation_subset_size": None,
     "max_steps_per_epoch": None,
     "samples_per_epoch": None,
 }
-RUNTIME_OPTIONS = {"checkpoint_dir", "log_dir", "device", "max_epochs", "patience", "num_workers"}
+RESUME_OPTIONS = {"checkpoint_dir", "log_dir", "device", "max_epochs", "patience", "num_workers", "sampling"}
 
 
 def parse_args():
@@ -59,7 +59,8 @@ def parse_args():
     parser.add_argument("--objective", choices=("classification", "regression", "error_aware"))
     parser.add_argument("--regression-loss", choices=("mse", "huber"))
     parser.add_argument("--huber-delta", type=float)
-    parser.add_argument("--sampling", choices=("shuffle", "uniform_mesh", "sequential"))
+    parser.add_argument("--sampling", choices=("shard_shuffle", "shuffle", "uniform_mesh", "sequential"),
+                        help="Training sampling strategy (default: shard_shuffle)")
     parser.add_argument("--num-workers", type=int, help="DataLoader worker processes (default: 4)")
     parser.add_argument("--subset-size", type=int, help="Fixed random training subset size in cells")
     parser.add_argument("--validation-subset-size", type=int, help="Fixed random validation subset size in cells")
@@ -75,10 +76,12 @@ def parse_args():
             parser.error("Unsupported checkpoint format")
         previous = checkpoint["training_config"]
         changed = [name for name, value in options.items()
-                   if name not in RUNTIME_OPTIONS and value != previous[name]]
+                   if name not in RESUME_OPTIONS and value != previous[name]]
         if changed:
             parser.error(f"Resume requires the original training settings. Changed: {', '.join(sorted(changed))}")
         config.update(previous)
+        if options.get("sampling", previous["sampling"]) != previous["sampling"]:
+            config["samples_per_epoch"] = None
     config.update(options)
     if "checkpoint_dir" in options and "log_dir" not in options:
         config["log_dir"] = None
@@ -164,7 +167,7 @@ def train(config, checkpoint):
         torch.set_rng_state(checkpoint["torch_rng_state"])
         if device.type == "cuda" and checkpoint["cuda_rng_state"] is not None:
             torch.cuda.set_rng_state(checkpoint["cuda_rng_state"], device)
-        if checkpoint["sampler_state"] is not None:
+        if config["sampling"] == checkpoint["training_config"]["sampling"] and checkpoint["sampler_state"] is not None:
             train_loader.sampler.load_state_dict(checkpoint["sampler_state"])
 
     if first_epoch > config["max_epochs"] or stale_epochs >= config["patience"]:

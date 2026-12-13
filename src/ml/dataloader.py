@@ -5,16 +5,17 @@ import operator
 import random
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict, defaultdict
-from itertools import accumulate
+from itertools import accumulate, batched, zip_longest
 from pathlib import Path
 
 import numpy as np
 import torch
+from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader, Dataset, Sampler, Subset
 
 
 class GridCellDataset(Dataset):
-    """Memory-map prepared shards on demand and normalize one cell at a time."""
+    """Memory-map prepared shards and normalize only the requested candidate rows."""
 
     def __init__(self, root, split, *, resolutions=None, shard_cache_size=32):
         if split not in ("train", "validation", "test"):
@@ -68,7 +69,10 @@ class GridCellDataset(Dataset):
         self._cache.move_to_end(shard_index)
         return self._cache[shard_index]
 
-    def __getitem__(self, index):
+    def shard_ends(self):
+        return self._ends
+
+    def _locate(self, index):
         index = operator.index(index)
         if index < 0:
             index += len(self)
@@ -77,13 +81,48 @@ class GridCellDataset(Dataset):
 
         shard_index = bisect_right(self._ends, index)
         cell_index = index - (self._ends[shard_index - 1] if shard_index else 0)
+        return index, shard_index, cell_index
+
+    def __getitem__(self, index):
+        index, shard_index, cell_index = self._locate(index)
         arrays = self._shard_arrays(shard_index)
         cell = arrays["cells"][cell_index]
         start, stop = arrays["offsets"][cell_index:cell_index + 2]
         indices = arrays["candidate_indices"][start:stop].astype(np.int64)
         features = ((arrays["features"][start:stop] - self._mean) / self._scale).astype(np.float32)
         errors = arrays["rmse"][start:stop].astype(np.float64)
+        return self._example(index, shard_index, cell, features, errors, indices)
 
+    def __getitems__(self, indices):
+        groups = defaultdict(list)
+        for position, index in enumerate(indices):
+            index, shard_index, cell_index = self._locate(index)
+            groups[shard_index].append((cell_index, position, index))
+
+        examples = [None] * len(indices)
+        for shard_index, group in groups.items():
+            if len(group) == 1:
+                _, position, index = group[0]
+                examples[position] = self[index]
+                continue
+            group.sort()
+            local_indices = np.fromiter((cell for cell, _, _ in group), dtype=np.intp)
+            arrays = self._shard_arrays(shard_index)
+            cells = arrays["cells"][local_indices]
+            starts = arrays["offsets"][local_indices].astype(np.intp)
+            lengths = arrays["offsets"][local_indices + 1].astype(np.intp) - starts
+            offsets = np.r_[0, lengths.cumsum()]
+            rows = np.repeat(starts - offsets[:-1], lengths) + np.arange(offsets[-1])
+            features = ((arrays["features"][rows] - self._mean) / self._scale).astype(np.float32)
+            errors = arrays["rmse"][rows].astype(np.float64, copy=False)
+            vertices = arrays["candidate_indices"][rows].astype(np.int64)
+            for cell, (_, position, index), start, stop in zip(cells, group, offsets[:-1], offsets[1:]):
+                examples[position] = self._example(
+                    index, shard_index, cell, features[start:stop], errors[start:stop], vertices[start:stop]
+                )
+        return examples
+
+    def _example(self, index, shard_index, cell, features, errors, indices):
         oracle_vertex = int(cell["oracle_vertex_index"])
         extreme_vertex = int(cell["extreme_vertex_index"])
         candidate_rows = {vertex: row for row, vertex in enumerate(indices.tolist())}
@@ -129,23 +168,15 @@ class GridCellDataset(Dataset):
 
 def collate_grid_cells(examples):
     """Pad to the longest cell in a batch. True mask entries identify valid candidates."""
-    lengths = [len(example["features"]) for example in examples]
-    batch_size, max_candidates = len(examples), max(lengths)
-    features = examples[0]["features"].new_zeros((batch_size, max_candidates, examples[0]["features"].shape[1]))
-    rmse = examples[0]["rmse"].new_zeros((batch_size, max_candidates))
-    candidate_indices = torch.full((batch_size, max_candidates), -1, dtype=torch.long)
-    valid_mask = torch.zeros((batch_size, max_candidates), dtype=torch.bool)
-    for row, (example, length) in enumerate(zip(examples, lengths)):
-        features[row, :length] = example["features"]
-        rmse[row, :length] = example["rmse"]
-        candidate_indices[row, :length] = example["candidate_indices"]
-        valid_mask[row, :length] = True
-
+    lengths = torch.tensor([len(example["features"]) for example in examples])
+    features = pad_sequence([example["features"] for example in examples], batch_first=True)
     return {
         "features": features,
-        "rmse": rmse,
-        "candidate_indices": candidate_indices,
-        "valid_mask": valid_mask,
+        "rmse": pad_sequence([example["rmse"] for example in examples], batch_first=True),
+        "candidate_indices": pad_sequence(
+            [example["candidate_indices"] for example in examples], batch_first=True, padding_value=-1
+        ),
+        "valid_mask": torch.arange(features.shape[1]) < lengths[:, None],
         **{
             key: torch.tensor([example[key] for example in examples], dtype=torch.long)
             for key in ("oracle_index", "extreme_index", "oracle_vertex_index", "extreme_vertex_index")
@@ -209,10 +240,35 @@ class UniformMeshSampler(Sampler):
         self.rng.setstate(state)
 
 
+class ShardShuffleSampler(ShuffledCellSampler):
+    """Shuffle shards and cells without allocating a dataset-wide permutation."""
+
+    def __init__(self, dataset, seed, batch_size):
+        super().__init__(dataset, seed)
+        ends = dataset.shard_ends()
+        self.ranges = [(start, stop) for start, stop in zip([0, *ends], ends) if start < stop]
+        self.chunk_size = max(1, batch_size // 4)
+
+    def __iter__(self):
+        dtype = np.uint32 if self.size <= 2**32 else np.uint64
+        for group in batched(self.rng.permutation(len(self.ranges)), 4):
+            streams = []
+            for shard_index in group:
+                indices = np.arange(*self.ranges[shard_index], dtype=dtype)
+                self.rng.shuffle(indices)
+                streams.append(batched(map(int, indices), self.chunk_size))
+            for blocks in zip_longest(*streams, fillvalue=()):
+                for block in blocks:
+                    yield from block
+
+
 class GridCellSubset(Subset):
     @property
     def feature_names(self):
         return self.dataset.feature_names
+
+    def shard_ends(self):
+        return [bisect_left(self.indices, end) for end in self.dataset.shard_ends()]
 
     def mesh_runs(self):
         """Map the base dataset's runs into the sorted subset's index space."""
@@ -232,7 +288,7 @@ def make_dataloader(root, split, *, batch_size=64, num_workers=0, sampling=None,
         raise ValueError("batch_size must be positive and num_workers cannot be negative")
     if sampling is None:
         sampling = "shuffle" if split == "train" else "sequential"
-    if sampling not in ("shuffle", "uniform_mesh", "sequential"):
+    if sampling not in ("shuffle", "shard_shuffle", "uniform_mesh", "sequential"):
         raise ValueError(f"Unknown sampling mode: {sampling}")
     if split != "train" and sampling != "sequential":
         raise ValueError("Validation and test loaders must use sequential sampling")
@@ -250,6 +306,8 @@ def make_dataloader(root, split, *, batch_size=64, num_workers=0, sampling=None,
     sampler = None
     if sampling == "shuffle":
         sampler = ShuffledCellSampler(dataset, seed)
+    elif sampling == "shard_shuffle":
+        sampler = ShardShuffleSampler(dataset, seed, batch_size)
     elif sampling == "uniform_mesh":
         sampler = UniformMeshSampler(dataset, samples_per_epoch or len(dataset), seed)
 
