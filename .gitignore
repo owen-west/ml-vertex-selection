@@ -6,3 +6,5 @@ data/raw/
 data/slices/
 data/grid_cells/
 data/oracle/
+data/features/
+data/ml_dataset/
