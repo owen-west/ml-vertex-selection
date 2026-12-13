@@ -11,12 +11,12 @@ from tqdm import tqdm
 
 
 def geometric_metrics(totals):
-    loss_sum, loss_weight, cells, correct, selected, extreme, oracle = totals
+    loss_sum, cells, correct, selected, extreme, oracle = totals
     if not cells:
         return {}
     gap = extreme - oracle
     return {
-        "loss": loss_sum / loss_weight,
+        "loss": loss_sum / cells,
         "oracle_accuracy": correct / cells,
         "selected_rmse": selected / cells,
         "extreme_rmse": extreme / cells,
@@ -31,7 +31,7 @@ def run_epoch(model, loader, device, resolutions, *, optimizer=None, max_steps=N
     training = optimizer is not None
     model.train(training)
     bins = {resolution: index for index, resolution in enumerate(resolutions)}
-    totals = torch.zeros((len(bins), 7), dtype=torch.float64, device=device)
+    totals = torch.zeros((len(bins), 6), dtype=torch.float64, device=device)
     start = perf_counter()
     steps = min(len(loader), max_steps) if max_steps is not None else len(loader)
     label = "Train" if training else "Validation"
@@ -43,15 +43,15 @@ def run_epoch(model, loader, device, resolutions, *, optimizer=None, max_steps=N
             )
             with torch.set_grad_enabled(training):
                 scores = model(features, mask)
-                loss_terms, weights = model.loss_terms(scores, mask, oracle_index=oracle, rmse=rmse)
+                losses = model.loss(scores, mask, oracle, reduction="none")
                 if training:
                     optimizer.zero_grad(set_to_none=True)
-                    (loss_terms.sum() / weights.sum()).backward()
+                    losses.mean().backward()
                     optimizer.step()
 
             selected = model.select(scores.detach(), mask)
             rows = torch.stack((
-                loss_terms.detach(), weights, torch.ones_like(oracle), selected == oracle,
+                losses.detach(), torch.ones_like(oracle), selected == oracle,
                 rmse.gather(1, selected[:, None]).squeeze(1),
                 rmse.gather(1, extreme[:, None]).squeeze(1),
                 rmse.gather(1, oracle[:, None]).squeeze(1),

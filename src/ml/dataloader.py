@@ -153,18 +153,6 @@ class GridCellDataset(Dataset):
             },
         }
 
-    def mesh_runs(self):
-        """Yield (mesh, first global cell index, length) from only the cell metadata."""
-        for shard_index, shard in enumerate(self.shards):
-            directory = self.root / shard["path"]
-            meshes = np.load(directory / "cells.npy", mmap_mode="r", allow_pickle=False)["mesh_index"]
-            offset = self._ends[shard_index] - len(meshes)
-            boundaries = (np.flatnonzero(meshes[1:] != meshes[:-1]) + 1).tolist()
-            starts = [0, *boundaries]
-            stops = [*boundaries, len(meshes)]
-            for start, stop in zip(starts, stops):
-                yield int(meshes[start]), offset + start, stop - start
-
 
 def collate_grid_cells(examples):
     """Pad to the longest cell in a batch. True mask entries identify valid candidates."""
@@ -185,69 +173,24 @@ def collate_grid_cells(examples):
     }
 
 
-class ShuffledCellSampler(Sampler):
-    """Shuffle all cells without replacement using a compact numeric permutation."""
+class ShardShuffleSampler(Sampler):
+    """Shuffle shards and cells without allocating a dataset-wide permutation."""
 
-    def __init__(self, dataset, seed):
+    def __init__(self, dataset, seed, batch_size):
         self.size = len(dataset)
         self.rng = np.random.default_rng(seed)
+        ends = dataset.shard_ends()
+        self.ranges = [(start, stop) for start, stop in zip([0, *ends], ends) if start < stop]
+        self.chunk_size = max(1, batch_size // 4)
 
     def __len__(self):
         return self.size
-
-    def __iter__(self):
-        dtype = np.uint32 if self.size <= 2**32 else np.uint64
-        indices = np.arange(self.size, dtype=dtype)
-        self.rng.shuffle(indices)
-        return map(int, indices)
 
     def state_dict(self):
         return self.rng.bit_generator.state
 
     def load_state_dict(self, state):
         self.rng.bit_generator.state = state
-
-
-class UniformMeshSampler(Sampler):
-    """Draw a mesh uniformly, then draw one of its cells uniformly, with replacement."""
-
-    def __init__(self, dataset, num_samples, seed):
-        runs = defaultdict(list)
-        for mesh_index, start, length in dataset.mesh_runs():
-            runs[mesh_index].append((start, length))
-
-        self.num_samples = num_samples
-        self.rng = random.Random(seed)
-        self.meshes = [
-            (tuple(start for start, _ in spans), tuple(accumulate(length for _, length in spans)))
-            for _, spans in sorted(runs.items())
-        ]
-
-    def __len__(self):
-        return self.num_samples
-
-    def __iter__(self):
-        for _ in range(self.num_samples):
-            starts, ends = self.rng.choice(self.meshes)
-            cell = self.rng.randrange(ends[-1])
-            run = bisect_right(ends, cell)
-            yield starts[run] + cell - (ends[run - 1] if run else 0)
-
-    def state_dict(self):
-        return self.rng.getstate()
-
-    def load_state_dict(self, state):
-        self.rng.setstate(state)
-
-
-class ShardShuffleSampler(ShuffledCellSampler):
-    """Shuffle shards and cells without allocating a dataset-wide permutation."""
-
-    def __init__(self, dataset, seed, batch_size):
-        super().__init__(dataset, seed)
-        ends = dataset.shard_ends()
-        self.ranges = [(start, stop) for start, stop in zip([0, *ends], ends) if start < stop]
-        self.chunk_size = max(1, batch_size // 4)
 
     def __iter__(self):
         dtype = np.uint32 if self.size <= 2**32 else np.uint64
@@ -270,30 +213,12 @@ class GridCellSubset(Subset):
     def shard_ends(self):
         return [bisect_left(self.indices, end) for end in self.dataset.shard_ends()]
 
-    def mesh_runs(self):
-        """Map the base dataset's runs into the sorted subset's index space."""
-        first = 0
-        for mesh, start, count in self.dataset.mesh_runs():
-            stop = bisect_left(self.indices, start + count, lo=first)
-            if stop > first:
-                yield mesh, first, stop - first
-            first = stop
 
-
-def make_dataloader(root, split, *, batch_size=64, num_workers=0, sampling=None, seed=42,
-                    samples_per_epoch=None, resolutions=None, shard_cache_size=32, pin_memory=False,
-                    subset_size=None):
-    """Build a shuffled or mesh-uniform training loader, or a sequential evaluation loader."""
+def make_dataloader(root, split, *, batch_size=64, num_workers=0, seed=42,
+                    resolutions=None, shard_cache_size=32, pin_memory=False, subset_size=None):
+    """Shuffle training shards and read validation and test cells in order."""
     if batch_size < 1 or num_workers < 0:
         raise ValueError("batch_size must be positive and num_workers cannot be negative")
-    if sampling is None:
-        sampling = "shuffle" if split == "train" else "sequential"
-    if sampling not in ("shuffle", "shard_shuffle", "uniform_mesh", "sequential"):
-        raise ValueError(f"Unknown sampling mode: {sampling}")
-    if split != "train" and sampling != "sequential":
-        raise ValueError("Validation and test loaders must use sequential sampling")
-    if samples_per_epoch is not None and (sampling != "uniform_mesh" or samples_per_epoch < 1):
-        raise ValueError("samples_per_epoch must be positive and is only used with uniform_mesh")
     if subset_size is not None and subset_size < 1:
         raise ValueError("subset_size must be positive")
 
@@ -303,13 +228,7 @@ def make_dataloader(root, split, *, batch_size=64, num_workers=0, sampling=None,
     if subset_size is not None and subset_size < len(dataset):
         indices = sorted(random.Random(seed).sample(range(len(dataset)), subset_size))
         dataset = GridCellSubset(dataset, indices)
-    sampler = None
-    if sampling == "shuffle":
-        sampler = ShuffledCellSampler(dataset, seed)
-    elif sampling == "shard_shuffle":
-        sampler = ShardShuffleSampler(dataset, seed, batch_size)
-    elif sampling == "uniform_mesh":
-        sampler = UniformMeshSampler(dataset, samples_per_epoch or len(dataset), seed)
+    sampler = ShardShuffleSampler(dataset, seed, batch_size) if split == "train" else None
 
     return DataLoader(
         dataset, batch_size=batch_size, sampler=sampler, num_workers=num_workers,

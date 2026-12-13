@@ -1,11 +1,9 @@
 import argparse
 import json
 import math
-import random
 import sys
 from pathlib import Path
 
-import numpy as np
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,17 +25,12 @@ DEFAULTS = {
     "patience": 5,
     "seed": 42,
     "resolutions": [16, 32, 64, 128],
-    "objective": "classification",
-    "regression_loss": "mse",
-    "huber_delta": 1.0,
-    "sampling": "shard_shuffle",
     "num_workers": 4,
     "subset_size": None,
     "validation_subset_size": None,
     "max_steps_per_epoch": None,
-    "samples_per_epoch": None,
 }
-RESUME_OPTIONS = {"checkpoint_dir", "log_dir", "device", "max_epochs", "patience", "num_workers", "sampling"}
+RESUME_OPTIONS = {"checkpoint_dir", "log_dir", "device", "max_epochs", "patience", "num_workers"}
 
 
 def parse_args():
@@ -56,16 +49,10 @@ def parse_args():
     parser.add_argument("--patience", type=int, help="Epochs without validation RMSE improvement (default: 5)")
     parser.add_argument("--seed", type=int, help="Random seed (default: 42)")
     parser.add_argument("--resolutions", nargs="+", type=int, help="Grid sizes (default: 16 32 64 128)")
-    parser.add_argument("--objective", choices=("classification", "regression", "error_aware"))
-    parser.add_argument("--regression-loss", choices=("mse", "huber"))
-    parser.add_argument("--huber-delta", type=float)
-    parser.add_argument("--sampling", choices=("shard_shuffle", "shuffle", "uniform_mesh", "sequential"),
-                        help="Training sampling strategy (default: shard_shuffle)")
     parser.add_argument("--num-workers", type=int, help="DataLoader worker processes (default: 4)")
     parser.add_argument("--subset-size", type=int, help="Fixed random training subset size in cells")
     parser.add_argument("--validation-subset-size", type=int, help="Fixed random validation subset size in cells")
     parser.add_argument("--max-steps-per-epoch", type=int, help="Maximum training batches per epoch")
-    parser.add_argument("--samples-per-epoch", type=int, help="Number of draws when using uniform mesh sampling")
     options = vars(parser.parse_args())
     resume_path = options.pop("resume", None)
     checkpoint = None
@@ -79,9 +66,7 @@ def parse_args():
                    if name not in RESUME_OPTIONS and value != previous[name]]
         if changed:
             parser.error(f"Resume requires the original training settings. Changed: {', '.join(sorted(changed))}")
-        config.update(previous)
-        if options.get("sampling", previous["sampling"]) != previous["sampling"]:
-            config["samples_per_epoch"] = None
+        config.update({key: previous[key] for key in DEFAULTS if key in previous})
     config.update(options)
     if "checkpoint_dir" in options and "log_dir" not in options:
         config["log_dir"] = None
@@ -89,15 +74,13 @@ def parse_args():
         config[name] = str(Path(config[name]).resolve())
     config["log_dir"] = str(Path(config["log_dir"] or Path(config["checkpoint_dir"]) / "tensorboard").resolve())
     for name in ("batch_size", "max_epochs", "patience", "subset_size", "validation_subset_size",
-                 "max_steps_per_epoch", "samples_per_epoch"):
+                 "max_steps_per_epoch"):
         if config[name] is not None and config[name] < 1:
             parser.error(f"--{name.replace('_', '-')} must be positive")
     if config["seed"] < 0 or config["num_workers"] < 0 or min(config["resolutions"]) < 1:
         parser.error("Seed and worker count must be nonnegative, and resolutions must be positive")
     if not math.isfinite(config["learning_rate"]) or config["learning_rate"] <= 0:
         parser.error("--learning-rate must be finite and positive")
-    if config["samples_per_epoch"] is not None and config["sampling"] != "uniform_mesh":
-        parser.error("--samples-per-epoch requires --sampling uniform_mesh")
     return config, checkpoint
 
 
@@ -125,22 +108,17 @@ def train(config, checkpoint):
 
     seed = config["seed"]
     torch.manual_seed(seed)
-    random.seed(seed)
-    np.random.seed(seed % 2**32)
     device = resolve_device(config["device"])
 
     resolutions = sorted(set(config["resolutions"]))
     dataset_dir = Path(config["dataset_dir"])
     normalization = json.loads((dataset_dir / "normalization.json").read_text(encoding="utf-8"))
     feature_names = normalization["feature_names"]
-    model_config = {
-        "num_features": len(feature_names),
-        "objective": config["objective"],
-        "regression_loss": config["regression_loss"],
-        "huber_delta": config["huber_delta"],
-    }
+    model_config = {"num_features": len(feature_names)}
+    if checkpoint is not None and checkpoint["model_config"].get("objective", "classification") != "classification":
+        raise ValueError("Only classification checkpoints can be resumed")
     if checkpoint is not None and (
-        checkpoint["model_config"] != model_config or checkpoint["feature_names"] != feature_names
+        checkpoint["model_config"]["num_features"] != len(feature_names) or checkpoint["feature_names"] != feature_names
         or checkpoint["normalization"] != normalization
     ):
         raise ValueError("Checkpoint model settings or dataset normalization differ")
@@ -149,9 +127,7 @@ def train(config, checkpoint):
         "batch_size": config["batch_size"], "num_workers": config["num_workers"], "seed": seed,
         "resolutions": resolutions, "pin_memory": device.type == "cuda",
     }
-    train_loader = make_dataloader(dataset_dir, "train", sampling=config["sampling"],
-                                   subset_size=config["subset_size"],
-                                   samples_per_epoch=config["samples_per_epoch"], **loader_options)
+    train_loader = make_dataloader(dataset_dir, "train", subset_size=config["subset_size"], **loader_options)
     val_loader = make_dataloader(dataset_dir, "validation", subset_size=config["validation_subset_size"],
                                  **loader_options)
     model = CandidateMLP(**model_config).to(device)
@@ -167,7 +143,7 @@ def train(config, checkpoint):
         torch.set_rng_state(checkpoint["torch_rng_state"])
         if device.type == "cuda" and checkpoint["cuda_rng_state"] is not None:
             torch.cuda.set_rng_state(checkpoint["cuda_rng_state"], device)
-        if config["sampling"] == checkpoint["training_config"]["sampling"] and checkpoint["sampler_state"] is not None:
+        if checkpoint["training_config"].get("sampling", "shard_shuffle") == "shard_shuffle":
             train_loader.sampler.load_state_dict(checkpoint["sampler_state"])
 
     if first_epoch > config["max_epochs"] or stale_epochs >= config["patience"]:
@@ -215,8 +191,7 @@ def train(config, checkpoint):
                 "stale_epochs": stale_epochs,
                 "torch_rng_state": torch.get_rng_state(),
                 "cuda_rng_state": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
-                "sampler_state": train_loader.sampler.state_dict()
-                if hasattr(train_loader.sampler, "state_dict") else None,
+                "sampler_state": train_loader.sampler.state_dict(),
             }
             if improved:
                 save_checkpoint(checkpoint_dir / "best.pt", state)
