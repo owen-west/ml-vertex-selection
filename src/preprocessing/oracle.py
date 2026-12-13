@@ -44,6 +44,22 @@ def reconstruct_segments(boundary, candidate):
     return np.array([[boundary[0], candidate], [candidate, boundary[1]]])
 
 
+def symmetric_polyline_rmse(original_segments, reconstructed, original_points=None):
+    if original_points is None:
+        original_points = sample_polyline(original_segments)
+    forward = mean_squared_point_to_polyline(original_points, reconstructed)
+    reverse = mean_squared_point_to_polyline(sample_polyline(reconstructed), original_segments)
+    return float(np.sqrt((forward + reverse) / 2))
+
+
+def boundary_chord_rmse(sample):
+    """Score a reconstruction using only the segment between the two intersections."""
+    vertices = np.asarray(sample["vertices"], dtype=float)
+    original = vertices[np.asarray(sample["edges"], dtype=int)]
+    chord = np.asarray(sample["intersection_points"], dtype=float)
+    return symmetric_polyline_rmse(original, chord[None, :, :])
+
+
 def score_cell(sample):
     """Return candidate scores and the lowest-error index into sample vertices."""
     vertices = np.asarray(sample["vertices"], dtype=float)
@@ -61,9 +77,7 @@ def score_cell(sample):
     for index in interior:
         candidate = vertices[index]
         reconstructed = reconstruct_segments(boundary, candidate)
-        forward = mean_squared_point_to_polyline(original_points, reconstructed)
-        reverse = mean_squared_point_to_polyline(sample_polyline(reconstructed), original_segments)
-        rmse = float(np.sqrt((forward + reverse) / 2))
+        rmse = symmetric_polyline_rmse(original_segments, reconstructed, original_points)
         scores.append({"vertex_index": int(index), "rmse": rmse})
 
     best = min(scores, key=lambda candidate: candidate["rmse"])
