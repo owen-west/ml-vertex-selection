@@ -2,6 +2,7 @@ import argparse
 import json
 import math
 import sys
+from copy import deepcopy
 from pathlib import Path
 
 import torch
@@ -21,7 +22,7 @@ DEFAULTS = {
     "device": "auto",
     "learning_rate": 0.001,
     "batch_size": 2048,
-    "max_epochs": 30,
+    "max_epochs": 10,
     "patience": 5,
     "seed": 42,
     "resolutions": [16, 32, 64, 128],
@@ -43,13 +44,14 @@ def parse_args():
     parser.add_argument("--log-dir", help="TensorBoard log directory (default: tensorboard/ under checkpoint directory)")
     parser.add_argument("--resume", type=Path, help="Resume from an epoch checkpoint, usually latest.pt")
     parser.add_argument("--device", help="PyTorch device (default: CUDA if available, otherwise CPU)")
-    parser.add_argument("--learning-rate", type=float, help="Adam learning rate (default: 0.001)")
-    parser.add_argument("--batch-size", type=int, help="Cells per batch (default: 512)")
-    parser.add_argument("--max-epochs", type=int, help="Maximum total epochs (default: 30)")
-    parser.add_argument("--patience", type=int, help="Epochs without validation RMSE improvement (default: 5)")
-    parser.add_argument("--seed", type=int, help="Random seed (default: 42)")
-    parser.add_argument("--resolutions", nargs="+", type=int, help="Grid sizes (default: 16 32 64 128)")
-    parser.add_argument("--num-workers", type=int, help="DataLoader worker processes (default: 4)")
+    parser.add_argument("--learning-rate", type=float, help=f"Adam learning rate (default: {DEFAULTS['learning_rate']})")
+    parser.add_argument("--batch-size", type=int, help=f"Cells per batch (default: {DEFAULTS['batch_size']})")
+    parser.add_argument("--max-epochs", type=int, help=f"Maximum total epochs (default: {DEFAULTS['max_epochs']})")
+    parser.add_argument("--patience", type=int, help=f"Early-stopping patience (default: {DEFAULTS['patience']})")
+    parser.add_argument("--seed", type=int, help=f"Random seed (default: {DEFAULTS['seed']})")
+    parser.add_argument("--resolutions", nargs="+", type=int,
+                        help=f"Grid sizes (default: {' '.join(map(str, DEFAULTS['resolutions']))})")
+    parser.add_argument("--num-workers", type=int, help=f"DataLoader workers (default: {DEFAULTS['num_workers']})")
     parser.add_argument("--subset-size", type=int, help="Fixed random training subset size in cells")
     parser.add_argument("--validation-subset-size", type=int, help="Fixed random validation subset size in cells")
     parser.add_argument("--max-steps-per-epoch", type=int, help="Maximum training batches per epoch")
@@ -194,8 +196,8 @@ def train(config, checkpoint):
                 "sampler_state": train_loader.sampler.state_dict(),
             }
             if improved:
-                save_checkpoint(checkpoint_dir / "best.pt", state)
-                best_model = torch.load(checkpoint_dir / "best.pt", map_location="cpu", weights_only=True)
+                best_model = deepcopy(state)
+                save_checkpoint(checkpoint_dir / "best.pt", best_model)
             save_checkpoint(checkpoint_dir / "latest.pt", {**state, "best_model": best_model})
             writer.flush()
             print(f"Epoch {epoch}/{config['max_epochs']} · train loss {training[0]['loss']:.6g} · "

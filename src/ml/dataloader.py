@@ -84,14 +84,7 @@ class GridCellDataset(Dataset):
         return index, shard_index, cell_index
 
     def __getitem__(self, index):
-        index, shard_index, cell_index = self._locate(index)
-        arrays = self._shard_arrays(shard_index)
-        cell = arrays["cells"][cell_index]
-        start, stop = arrays["offsets"][cell_index:cell_index + 2]
-        indices = arrays["candidate_indices"][start:stop].astype(np.int64)
-        features = ((arrays["features"][start:stop] - self._mean) / self._scale).astype(np.float32)
-        errors = arrays["rmse"][start:stop].astype(np.float64)
-        return self._example(index, shard_index, cell, features, errors, indices)
+        return self.__getitems__([index])[0]
 
     def __getitems__(self, indices):
         groups = defaultdict(list)
@@ -101,10 +94,6 @@ class GridCellDataset(Dataset):
 
         examples = [None] * len(indices)
         for shard_index, group in groups.items():
-            if len(group) == 1:
-                _, position, index = group[0]
-                examples[position] = self[index]
-                continue
             group.sort()
             local_indices = np.fromiter((cell for cell, _, _ in group), dtype=np.intp)
             arrays = self._shard_arrays(shard_index)
@@ -112,6 +101,7 @@ class GridCellDataset(Dataset):
             starts = arrays["offsets"][local_indices].astype(np.intp)
             lengths = arrays["offsets"][local_indices + 1].astype(np.intp) - starts
             offsets = np.r_[0, lengths.cumsum()]
+            # Convert packed batch offsets back to candidate rows in the shard.
             rows = np.repeat(starts - offsets[:-1], lengths) + np.arange(offsets[-1])
             features = ((arrays["features"][rows] - self._mean) / self._scale).astype(np.float32)
             errors = arrays["rmse"][rows].astype(np.float64, copy=False)
