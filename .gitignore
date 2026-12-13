@@ -1,6 +1,7 @@
 .idea/
 
 .venv/
+__pycache__/
 
 data/raw/
 data/slices/
@@ -8,4 +9,5 @@ data/grid_cells/
 data/oracle/
 data/features/
 data/ml_dataset/
-data/.prepare-ml-ss24czf3
+data/.prepare-ml-*/
+checkpoints/candidate_mlp/
