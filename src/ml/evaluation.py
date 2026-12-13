@@ -38,23 +38,32 @@ def mesh_key(entry):
     return metadata["resolution"], metadata["mesh_path"]
 
 
-def compare_cells(model, loader, device, oracle_dir):
+def source_cells(entries, oracle_dir):
     """Match prepared cells to their source contours, streaming one mesh at a time."""
-    for (resolution, mesh), entries in groupby(predict_cells(model, loader, device), key=mesh_key):
+    for (resolution, mesh), mesh_entries in groupby(entries, key=mesh_key):
         path = oracle_dir / str(resolution) / mesh / "oracle.jsonl"
         with path.open(encoding="utf-8") as source:
             records = ((cell_key(record), record) for record in map(json.loads, source))
             current = next(records, None)
-            for metadata, scores, correct in entries:
+            for entry in mesh_entries:
+                metadata = entry[0]
                 key = (metadata["source_slice"], *metadata["cell"])
                 while current is not None and current[0] < key:
                     current = next(records, None)
                 if current is None or current[0] != key:
                     raise ValueError(f"Missing source geometry in {path} for cell {key}")
                 record = current[1]
-                if record["source_mesh"] != metadata["source_mesh"] or record["oracle"]["rmse"] != scores[3]:
-                    raise ValueError(f"Source oracle and prepared labels differ in {path} for cell {key}")
-                yield resolution, mesh, np.append(scores, boundary_chord_rmse(record)), correct
+                if record["source_mesh"] != metadata["source_mesh"]:
+                    raise ValueError(f"Source mesh and prepared metadata differ in {path} for cell {key}")
+                yield entry, record
+
+
+def compare_cells(model, loader, device, oracle_dir):
+    predictions = predict_cells(model, loader, device)
+    for (metadata, scores, correct), record in source_cells(predictions, oracle_dir):
+        if record["oracle"]["rmse"] != scores[3]:
+            raise ValueError(f"Source oracle and prepared labels differ for {metadata}")
+        yield metadata["resolution"], metadata["mesh_path"], np.append(scores, boundary_chord_rmse(record)), correct
 
 
 class Comparison:
