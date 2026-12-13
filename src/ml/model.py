@@ -52,6 +52,11 @@ class CandidateMLP(nn.Module):
 
     def loss(self, scores, valid_mask, *, oracle_index=None, rmse=None):
         """Compute a scalar objective from candidate scores and labels."""
+        totals, weights = self.loss_terms(scores, valid_mask, oracle_index=oracle_index, rmse=rmse)
+        return totals.sum() / weights.sum()
+
+    def loss_terms(self, scores, valid_mask, *, oracle_index=None, rmse=None):
+        """Return per-cell loss totals and weights for exact aggregation across batches."""
         self._validate_mask(scores, valid_mask)
         if self.objective == "classification":
             if (oracle_index is None or oracle_index.shape != scores.shape[:1]
@@ -60,22 +65,25 @@ class CandidateMLP(nn.Module):
             if (torch.any((oracle_index < 0) | (oracle_index >= scores.shape[1]))
                     or not valid_mask.gather(1, oracle_index[:, None]).all()):
                 raise ValueError("Every oracle index must refer to a valid candidate")
-            return F.cross_entropy(scores.masked_fill(~valid_mask, -torch.inf), oracle_index)
+            losses = F.cross_entropy(scores.masked_fill(~valid_mask, -torch.inf), oracle_index, reduction="none")
+            return losses, torch.ones_like(losses)
 
         if rmse is None or rmse.shape != scores.shape or not rmse.is_floating_point():
             raise ValueError("rmse must be a floating-point tensor matching scores")
         if self.objective == "error_aware":
             probabilities = scores.masked_fill(~valid_mask, -torch.inf).softmax(dim=1)
             expected_error = (probabilities * rmse.masked_fill(~valid_mask, 0)).sum(dim=1)
-            return expected_error.mean()
+            return expected_error, torch.ones_like(expected_error)
 
         # Reduce over valid candidates only. Match dtypes for the loss and its backward pass.
         dtype = torch.promote_types(scores.dtype, rmse.dtype)
-        predictions = scores[valid_mask].to(dtype)
-        targets = rmse[valid_mask].to(dtype)
+        predictions = scores.masked_fill(~valid_mask, 0).to(dtype)
+        targets = rmse.masked_fill(~valid_mask, 0).to(dtype)
         if self.regression_loss == "huber":
-            return F.huber_loss(predictions, targets, delta=self.huber_delta)
-        return F.mse_loss(predictions, targets)
+            losses = F.huber_loss(predictions, targets, delta=self.huber_delta, reduction="none")
+        else:
+            losses = F.mse_loss(predictions, targets, reduction="none")
+        return losses.sum(dim=1), valid_mask.sum(dim=1)
 
     def select(self, scores, valid_mask):
         """Return one valid candidate-row index per cell from precomputed scores."""
