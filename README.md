@@ -1,26 +1,24 @@
-# ml-vertex-selection
-A machine learning approach to vertex selection for grid-based mesh reconstruction
+# ML Vertex Selection
 
-## Installation
-In order to run the project, please download the following:
-- uv
+A small neural network picks one interior vertex per grid cell to reconstruct 2D mesh contours.
 
-And if you would like to download the ABC dataset with our scripts, you must also install:
-- curl
-- 7zip
+## Setup
 
-## Download ABC (Optional)
+Use Python 3.14+, `uv`, and [PyTorch](https://pytorch.org/get-started/locally/). Install TensorBoard with `uv pip install tensorboard`.
 
-## Create 2D Slices (Optional)
+## Data and training
 
-## Dataset progress
+If you already have `data/ml_dataset/`, skip to the last command. Downloading ABC requires `curl` and 7-Zip.
 
-The dataset scripts report workload totals and remaining work. In a terminal,
-long-running stages also show a progress bar with their processing rate.
-Pass `--count-cells` to `generate_grid_cells.py`, `calculate_oracle.py`, or
-`split_grid_cells.py` for exact dataset-wide cell counts. This reads JSONL
-files, so it can take longer on a large dataset.
+```sh
+uv run python scripts/download_abc.py
+uv run python scripts/generate_slices.py
+uv run python scripts/generate_grid_cells.py
+uv run python scripts/split_grid_cells.py
+uv run python scripts/calculate_oracle.py
+uv run python scripts/calculate_features.py
+uv run python scripts/prepare_ml_dataset.py
+uv run python scripts/train_candidate_mlp.py
+```
 
-## Training the Model
-
-## Results
+See [test results](notebooks/compare_test_results.ipynb) for reconstruction comparisons and timing.
